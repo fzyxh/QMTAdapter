@@ -50,7 +50,7 @@ def run(config_path, report_path):
         if not value.get('readonly_test', {}).get('enabled'):
             raise ValueError('Connected server is not the guarded read-only test')
         runtime = value.get('runtime', {})
-        if (runtime.get('adapter_version') != '0.10.1' or runtime.get('protocol_version') != 9
+        if (runtime.get('adapter_version') != '0.10.2' or runtime.get('protocol_version') != 9
                 or not runtime.get('python_version', '').startswith('3.12.')
                 or runtime.get('python_implementation') != 'CPython' or runtime.get('pointer_bits') != 64):
             raise ValueError('Unexpected server runtime: ' + json.dumps(runtime))

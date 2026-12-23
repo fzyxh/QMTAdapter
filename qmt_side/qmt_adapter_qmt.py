@@ -40,7 +40,7 @@ CONFIG_PATH = globals().get("QMT_ADAPTER_CONFIG_PATH") or os.environ.get(
 )
 
 PROTOCOL_VERSION = 9
-ADAPTER_VERSION = "0.10.1"
+ADAPTER_VERSION = "0.10.2"
 # UTF-8 JSON正文上限，不包含4字节帧长度前缀。
 MAX_MESSAGE_SIZE = 5 * 1024 * 1024
 STRATEGY_NAME = "QMT_ADAPTER_V1"
@@ -148,6 +148,7 @@ ORDER_STATUSES = (
     "FILLED",
     "CANCELED",
     "REJECTED",
+    "CONFIRMED",
     "UNKNOWN",
 )
 BOOK_LIQUIDITY_DEFAULTS = {
@@ -1796,6 +1797,7 @@ def _reported_order_status(raw, current_status):
         55: "PARTIALLY_FILLED",
         56: "FILLED",
         57: "REJECTED",
+        86: "CONFIRMED",  # ENTRUST_STATUS_DETERMINED
         255: "UNKNOWN",
     }
     if order_status in status_map:
@@ -1834,11 +1836,12 @@ def _derive_order_status(raw, current_status):
     return reported_status
 
 
-def _is_stale_terminal_order_event(raw, current_status):
-    return (
-        current_status in ORDER_TERMINAL_STATUSES
-        and _reported_order_status(raw, current_status) != current_status
-    )
+def _is_stale_order_event(raw, current_status):
+    reported = _reported_order_status(raw, current_status)
+    if current_status in ORDER_TERMINAL_STATUSES:
+        return reported != current_status
+    # 已确认可以接收后续废单等回报，迟到的已报不能覆盖确认原文。
+    return current_status == "CONFIRMED" and reported == "SUBMITTED"
 
 
 class PipeServer(object):
@@ -2849,6 +2852,17 @@ class OrderStore(object):
                 "UPDATE orders SET payload_hash=? WHERE client_order_id=?",
                 (payload_hash, row["client_order_id"]),
             )
+        if self.conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            # 迁移本地委托的派生状态，保留柜台原文、回报时间和终态。
+            for key, raw in self.conn.execute(
+                "SELECT client_order_id,raw_json FROM orders WHERE raw_json IS NOT NULL "
+                "AND status IN ('SUBMITTED','UNKNOWN')"
+            ).fetchall():
+                if _reported_order_status(json.loads(raw), None) == "CONFIRMED":
+                    self.conn.execute(
+                        "UPDATE orders SET status='CONFIRMED' WHERE client_order_id=?", (key,)
+                    )
+            self.conn.execute("PRAGMA user_version=1")
         self.conn.commit()
 
     def insert_order(self, request_id, payload, wire_tag, qmt_remark, payload_hash):
@@ -2880,21 +2894,27 @@ class OrderStore(object):
             )
             self.conn.commit()
 
+    def finish_submission(self, client_order_id, status):
+        # passorder 可能同步触发柜台回调。只有仍在等待本地调用的委托才能推进。
+        with self.lock:
+            row = self.get_order(client_order_id)
+            if row["status"] == "PENDING_QMT" and not row["qmt_order_id"]:
+                self.update_order(client_order_id, status=status)
+                return self.get_order(client_order_id)
+            return row
+
     def update_order(self, client_order_id, status=None, qmt_order_id=None, raw=None):
         with self.lock:
             row = self.get_order(client_order_id)
             if not row:
                 return
-            next_status = status or row["status"]
-            next_raw_json = (
-                _canonical_json(raw) if raw is not None else row["raw_json"]
-            )
-            if row["status"] in ORDER_TERMINAL_STATUSES:
-                next_status = row["status"]
-                if raw is not None and _is_stale_terminal_order_event(
-                    raw, row["status"]
-                ):
-                    next_raw_json = row["raw_json"]
+            if raw is not None:
+                if _is_stale_order_event(raw, row["status"]):
+                    return
+                # 在持久化锁内依据最新状态处理回调和批量补查。
+                status = _derive_order_status(raw, row["status"])
+            next_status = row["status"] if row["status"] in ORDER_TERMINAL_STATUSES else status or row["status"]
+            next_raw_json = _canonical_json(raw) if raw is not None else row["raw_json"]
             self.conn.execute(
                 "UPDATE orders SET status=?,qmt_order_id=?,raw_json=?,updated_at=? "
                 "WHERE client_order_id=?",
@@ -4382,10 +4402,8 @@ class BridgeRuntime(object):
         row = self.store.get_order_by_wire_tag(wire_order_tag)
         if not row:
             return None
-        status = _derive_order_status(raw, row["status"])
         self.store.update_order(
             row["client_order_id"],
-            status=status,
             qmt_order_id=qmt_order_id,
             raw=raw,
         )
@@ -6001,26 +6019,16 @@ class BridgeRuntime(object):
                 context_info,
             )
         except Exception as exc:
-            row = self.store.get_order(client_order_id)
-            if row and row["qmt_order_id"]:
-                self.store.update_order(client_order_id, status="SUBMITTED")
-                return self._place_order_result(
-                    self.store.get_order(client_order_id), request_id, False
-                )
-            self.store.update_order(client_order_id, status="UNKNOWN")
+            row = self.store.finish_submission(client_order_id, "UNKNOWN")
+            if row["qmt_order_id"]:
+                return self._place_order_result(row, request_id, False)
             raise UncertainError(
                 "COMMAND_UNCERTAIN",
                 "passorder raised after the QMT call boundary: %s" % exc,
                 {"client_order_id": client_order_id},
             )
-        row = self.store.get_order(client_order_id)
-        if row and row["qmt_order_id"]:
-            self.store.update_order(client_order_id, status="SUBMITTED")
-        else:
-            self.store.update_order(client_order_id, status="PENDING_BROKER_ID")
-        return self._place_order_result(
-            self.store.get_order(client_order_id), request_id, False
-        )
+        row = self.store.finish_submission(client_order_id, "PENDING_BROKER_ID")
+        return self._place_order_result(row, request_id, False)
 
     def _place_stock_order(self, payload, request_id, context_info):
         account_id, instrument, side, quantity, price_type, limit_price = (
@@ -6557,10 +6565,8 @@ class BridgeRuntime(object):
                     continue
                 for wire_tag, row in tags.items():
                     if remark.startswith(wire_tag):
-                        status = _derive_order_status(raw, row["status"])
                         self.store.update_order(
                             row["client_order_id"],
-                            status=status,
                             qmt_order_id=qmt_order_id,
                             raw=raw,
                         )
@@ -6598,7 +6604,7 @@ class BridgeRuntime(object):
             cached_qmt_order_id = str(
                 cached_raw.get("m_strOrderSysID", "") or ""
             ).strip()
-            if cached_qmt_order_id:
+            if cached_qmt_order_id and not _is_stale_order_event(cached_raw, effective_status):
                 raw = cached_raw
                 effective_qmt_order_id = cached_qmt_order_id
                 effective_status = _derive_order_status(raw, effective_status)

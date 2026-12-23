@@ -202,6 +202,7 @@ SQLite 表：
 | 55 | `PARTIALLY_FILLED` |
 | 56 | `FILLED` |
 | 57 | `REJECTED` |
+| 86 | `CONFIRMED` |
 | 255 | `UNKNOWN` |
 
 父单累计成交量是所有轮次、所有子单 `m_nVolumeTraded` 的总和。只有累计成交量

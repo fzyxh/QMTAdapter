@@ -1,6 +1,6 @@
 # QMT Adapter 部署与函数调用说明
 
-本文档对应QMTAdapter `0.10.1`、命名管道协议9，说明大 QMT 端脚本的部署方式，
+本文档对应QMTAdapter `0.10.2`、命名管道协议9，说明大 QMT 端脚本的部署方式，
 以及外部封装库的同步、异步函数调用方法。
 
 大 QMT 宿主必须为 **64 位 CPython 3.12.x**；外部 SDK 最低 **Python 3.11**，
@@ -153,7 +153,7 @@ SQLite 启用 WAL 后，运行期间可能在同一目录生成 `bridge.db-wal` 
 
 ```json
 {
-  "version": "0.10.1",
+  "version": "0.10.2",
   "pipe_name": "\\\\.\\pipe\\qmt_adapter",
   "quote_pipe_name": "\\\\.\\pipe\\qmt_adapter_quote",
   "auth_token": "由部署命令生成的64位十六进制字符串",
@@ -1129,7 +1129,11 @@ result = client.cleanup_history(before_date="2026-09-01")
 
 Bridge 已将 QMT 普通股票委托状态 48 至 57 标准化为
 `SUBMITTED`、`CANCEL_PENDING`、`PARTIALLY_FILLED`、`CANCELED`、
-`FILLED` 和 `REJECTED`。开启 `include_raw` 后可核对以下原始字段：
+`FILLED` 和 `REJECTED`。QMT 的 86（已确认）对应 `CONFIRMED`，255 对应 `UNKNOWN`。
+申购确认只说明柜台已确认申请，后续中签、缴款和持仓须分别核实。
+可在 `wait_orders` 中显式等待 `CONFIRMED`，默认的三种终态保持不变。
+
+开启 `include_raw` 后可核对以下原始字段：
 
 - `m_nVolumeTotalOriginal`：原始委托数量；
 - `m_nVolumeTraded`：已成交数量；
